@@ -20,6 +20,8 @@ from langchain_core.messages import (
     SystemMessage,
 )
 
+from langchain_core.runnables import RunnableConfig
+
 from langchain_core.tools import tool
 
 from langgraph.graph import StateGraph, START, END
@@ -339,9 +341,9 @@ llm_with_tools = llm.bind_tools(all_tools)
 # ==================================================
 
 
-def agent_node(state: AgentState) -> dict:
+def agent_node(state: AgentState, config: RunnableConfig) -> dict:
     """LLM reasoning node."""
-    response = llm_with_tools.invoke(state["messages"])
+    response = llm_with_tools.invoke(state["messages"], config=config)
     return {"messages": [response]}
 
 
@@ -806,225 +808,248 @@ if prompt:
             }
 
             # Stream the graph
-            for chunk in app_graph.stream(
+            final_answer_container = st.empty()
+            streamed_text = ""
+
+            for event in app_graph.stream(
                 {
                     "messages": messages,
                     "tools_used": set(),
                 },
                 config=graph_config,
+                stream_mode=["messages", "updates"]
             ):
+                if len(event) == 2:
+                    stream_type, chunk = event
+                else:
+                    stream_type = "updates"
+                    chunk = event
 
-                # ==============================
-                # AGENT NODE → THINK
-                # ==============================
-                if "agent" in chunk:
-                    phase_elapsed = (
-                        time.time() - phase_start_time
-                    )
-                    node_transitions.append("agent")
-                    phase_start_time = time.time()
+                # Process raw messages for streaming token-by-token
+                if stream_type == "messages":
+                    msg_chunk, metadata = chunk
+                    # We only stream the final answer from the agent (no tool calls)
+                    if metadata.get("langgraph_node") == "agent" and not getattr(msg_chunk, "tool_calls", None):
+                        if msg_chunk.content:
+                            streamed_text += msg_chunk.content
+                            final_answer_container.markdown(streamed_text + "▌")
 
-                    for m in chunk["agent"]["messages"]:
-                        accumulated_messages.append(m)
-
-                    agent_msg = (
-                        chunk["agent"]["messages"][-1]
-                    )
-
-                    if agent_msg.tool_calls:
-                        iteration += 1
-                        st.markdown(
-                            f"---\n### 🔄 Iteration {iteration}"
+                # Process state updates for UI logic
+                elif stream_type == "updates":
+                    # ==============================
+                    # AGENT NODE → THINK
+                    # ==============================
+                    if "agent" in chunk:
+                        phase_elapsed = (
+                            time.time() - phase_start_time
                         )
-                        st.caption(
-                            f"📍 **Node:** `agent` | "
-                            f"**Transition #{len(node_transitions)}** | "
-                            f"**Path:** "
-                            f"`{' → '.join(node_transitions)}`"
-                        )
+                        node_transitions.append("agent")
+                        phase_start_time = time.time()
 
-                        # THINK
-                        st.markdown("#### 🧠 THINK")
-                        st.caption(
-                            "Agent is reasoning about the "
-                            "query and deciding what to do."
+                        for m in chunk["agent"]["messages"]:
+                            accumulated_messages.append(m)
+
+                        agent_msg = (
+                            chunk["agent"]["messages"][-1]
                         )
 
-                        token_info = ""
-                        if (
-                            hasattr(
-                                agent_msg, "usage_metadata"
-                            )
-                            and agent_msg.usage_metadata
-                        ):
-                            u = agent_msg.usage_metadata
-                            token_info = (
-                                f"📊 Input: `{u.get('input_tokens', 0)}` | "
-                                f"Output: `{u.get('output_tokens', 0)}` | "
-                                f"Total: `{u.get('total_tokens', 0)}`"
-                            )
-                        elif agent_msg.response_metadata.get(
-                            "token_usage"
-                        ):
-                            u = agent_msg.response_metadata[
-                                "token_usage"
-                            ]
-                            token_info = (
-                                f"📊 Input: `{u.get('prompt_tokens', 0)}` | "
-                                f"Output: `{u.get('completion_tokens', 0)}` | "
-                                f"Total: `{u.get('total_tokens', 0)}`"
-                            )
-
-                        model_name = (
-                            agent_msg.response_metadata.get(
-                                "model_name", "Azure OpenAI"
-                            )
-                        )
-                        st.caption(
-                            f"🤖 **Model:** `{model_name}` | {token_info}"
-                        )
-
-                        if agent_msg.content:
-                            st.info(
-                                f"💭 **Agent Reasoning:**\n\n"
-                                f"{agent_msg.content}"
-                            )
-                        else:
-                            st.info(
-                                "💭 **Agent Reasoning:** "
-                                "*(Deciding based on context)*"
-                            )
-
-                        # ACT
-                        st.markdown("#### ⚡ ACT")
-                        st.caption(
-                            f"Calling "
-                            f"{len(agent_msg.tool_calls)} "
-                            f"tool(s)."
-                        )
-
-                        for tc in agent_msg.tool_calls:
-                            tn = tc["name"]
-                            ta = tc["args"]
-                            tools_used.add(tn)
-
-                            emoji = (
-                                "📚" if tn == "search_knowledge_base"
-                                else "🌤️" if tn == "get_weather"
-                                else "🌐"
-                            )
-                            label = (
-                                "Knowledge Base"
-                                if tn == "search_knowledge_base"
-                                else "Weather API"
-                                if tn == "get_weather"
-                                else "Web Search (Tavily)"
-                            )
-                            q = ta.get(
-                                "query",
-                                ta.get("location", str(ta)),
-                            )
+                        if agent_msg.tool_calls:
+                            iteration += 1
                             st.markdown(
-                                f"{emoji} **Tool:** `{tn}` ({label})"
+                                f"---\n### 🔄 Iteration {iteration}"
                             )
-                            st.markdown(
-                                f"📥 **Input:** `{q}`"
-                            )
-                            st.markdown(
-                                f"🔑 **Call ID:** `{tc['id']}`"
+                            st.caption(
+                                f"📍 **Node:** `agent` | "
+                                f"**Transition #{len(node_transitions)}** | "
+                                f"**Path:** "
+                                f"`{' → '.join(node_transitions)}`"
                             )
 
-                        with st.expander(
-                            f"⚙️ Raw Agent Message (Iter {iteration})",
-                            expanded=False,
-                        ):
-                            st.json([
-                                {
-                                    "role": m.type,
-                                    "content": m.content,
-                                    "tool_calls": getattr(
-                                        m, "tool_calls", None
-                                    ),
-                                }
-                                for m in chunk["agent"]["messages"]
-                            ])
-
-                        with st.expander(
-                            f"🗂️ AgentState (After agent — Iter {iteration})",
-                            expanded=False,
-                        ):
-                            st.markdown(
-                                f"**Node:** `agent`\n\n"
-                                f"**messages:** `{len(accumulated_messages)}`\n\n"
-                                f"**tools_used:** `{tools_used}`\n\n"
-                                f"**Path:** `{' → '.join(node_transitions)}`\n\n"
-                                f"**should_continue →** `'tools'`"
+                            # THINK
+                            st.markdown("#### 🧠 THINK")
+                            st.caption(
+                                "Agent is reasoning about the "
+                                "query and deciding what to do."
                             )
-                            st.json([
-                                {
-                                    "index": i,
-                                    "type": m.type,
-                                    "has_tool_calls": bool(
-                                        getattr(m, "tool_calls", None)
-                                    ),
-                                    "preview": str(m.content)[:100],
-                                }
-                                for i, m in enumerate(
-                                    accumulated_messages
+
+                            token_info = ""
+                            if (
+                                hasattr(
+                                    agent_msg, "usage_metadata"
                                 )
-                            ])
-
-                    else:
-                        # Final answer
-                        st.markdown("---")
-                        st.markdown("### ✅ Final Answer Generation")
-                        st.caption(
-                            f"📍 **Node:** `agent` (terminal) | "
-                            f"**Path:** "
-                            f"`{' → '.join(node_transitions)}`"
-                        )
-                        st.caption(
-                            "Agent synthesizing the final response."
-                        )
-
-                        token_info = ""
-                        if (
-                            hasattr(
-                                agent_msg, "usage_metadata"
-                            )
-                            and agent_msg.usage_metadata
-                        ):
-                            u = agent_msg.usage_metadata
-                            token_info = (
-                                f"Input: `{u.get('input_tokens', 0)}` | "
-                                f"Output: `{u.get('output_tokens', 0)}` | "
-                                f"Total: `{u.get('total_tokens', 0)}`"
-                            )
-                        elif agent_msg.response_metadata.get(
-                            "token_usage"
-                        ):
-                            u = agent_msg.response_metadata[
+                                and agent_msg.usage_metadata
+                            ):
+                                u = agent_msg.usage_metadata
+                                token_info = (
+                                    f"📊 Input: `{u.get('input_tokens', 0)}` | "
+                                    f"Output: `{u.get('output_tokens', 0)}` | "
+                                    f"Total: `{u.get('total_tokens', 0)}`"
+                                )
+                            elif agent_msg.response_metadata.get(
                                 "token_usage"
-                            ]
-                            token_info = (
-                                f"Input: `{u.get('prompt_tokens', 0)}` | "
-                                f"Output: `{u.get('completion_tokens', 0)}` | "
-                                f"Total: `{u.get('total_tokens', 0)}`"
+                            ):
+                                u = agent_msg.response_metadata[
+                                    "token_usage"
+                                ]
+                                token_info = (
+                                    f"📊 Input: `{u.get('prompt_tokens', 0)}` | "
+                                    f"Output: `{u.get('completion_tokens', 0)}` | "
+                                    f"Total: `{u.get('total_tokens', 0)}`"
+                                )
+
+                            model_name = (
+                                agent_msg.response_metadata.get(
+                                    "model_name", "Azure OpenAI"
+                                )
+                            )
+                            st.caption(
+                                f"🤖 **Model:** `{model_name}` | {token_info}"
                             )
 
-                        model_name = (
-                            agent_msg.response_metadata.get(
-                                "model_name", "Azure OpenAI"
-                            )
-                        )
-                        st.caption(
-                            f"🤖 **Model:** `{model_name}` | "
-                            f"📊 **Tokens** — {token_info}"
-                        )
+                            if agent_msg.content:
+                                st.info(
+                                    f"💭 **Agent Reasoning:**\n\n"
+                                    f"{agent_msg.content}"
+                                )
+                            else:
+                                st.info(
+                                    "💭 **Agent Reasoning:** "
+                                    "*(Deciding based on context)*"
+                                )
 
-                        if agent_msg.content:
-                            st.success("✍️ **Final answer ready!**")
-                            answer = agent_msg.content
+                            # ACT
+                            st.markdown("#### ⚡ ACT")
+                            st.caption(
+                                f"Calling "
+                                f"{len(agent_msg.tool_calls)} "
+                                f"tool(s)."
+                            )
+
+                            for tc in agent_msg.tool_calls:
+                                tn = tc["name"]
+                                ta = tc["args"]
+                                tools_used.add(tn)
+
+                                emoji = (
+                                    "📚" if tn == "search_knowledge_base"
+                                    else "🌤️" if tn == "get_weather"
+                                    else "🌐"
+                                )
+                                label = (
+                                    "Knowledge Base"
+                                    if tn == "search_knowledge_base"
+                                    else "Weather API"
+                                    if tn == "get_weather"
+                                    else "Web Search (Tavily)"
+                                )
+                                q = ta.get(
+                                    "query",
+                                    ta.get("location", str(ta)),
+                                )
+                                st.markdown(
+                                    f"{emoji} **Tool:** `{tn}` ({label})"
+                                )
+                                st.markdown(
+                                    f"📥 **Input:** `{q}`"
+                                )
+                                st.markdown(
+                                    f"🔑 **Call ID:** `{tc['id']}`"
+                                )
+
+                            with st.expander(
+                                f"⚙️ Raw Agent Message (Iter {iteration})",
+                                expanded=False,
+                            ):
+                                st.json([
+                                    {
+                                        "role": m.type,
+                                        "content": m.content,
+                                        "tool_calls": getattr(
+                                            m, "tool_calls", None
+                                        ),
+                                    }
+                                    for m in chunk["agent"]["messages"]
+                                ])
+
+                            with st.expander(
+                                f"🗂️ AgentState (After agent — Iter {iteration})",
+                                expanded=False,
+                            ):
+                                st.markdown(
+                                    f"**Node:** `agent`\n\n"
+                                    f"**messages:** `{len(accumulated_messages)}`\n\n"
+                                    f"**tools_used:** `{tools_used}`\n\n"
+                                    f"**Path:** `{' → '.join(node_transitions)}`\n\n"
+                                    f"**should_continue →** `'tools'`"
+                                )
+                                st.json([
+                                    {
+                                        "index": i,
+                                        "type": m.type,
+                                        "has_tool_calls": bool(
+                                            getattr(m, "tool_calls", None)
+                                        ),
+                                        "preview": str(m.content)[:100],
+                                    }
+                                    for i, m in enumerate(
+                                        accumulated_messages
+                                    )
+                                ])
+
+                        else:
+                            # Final answer complete, clean up cursor
+                            if streamed_text:
+                                final_answer_container.markdown(streamed_text)
+                                
+                            st.markdown("---")
+                            st.markdown("### ✅ Final Answer Generation")
+                            st.caption(
+                                f"📍 **Node:** `agent` (terminal) | "
+                                f"**Path:** "
+                                f"`{' → '.join(node_transitions)}`"
+                            )
+                            st.caption(
+                                "Agent synthesizing the final response."
+                            )
+
+                            token_info = ""
+                            if (
+                                hasattr(
+                                    agent_msg, "usage_metadata"
+                                )
+                                and agent_msg.usage_metadata
+                            ):
+                                u = agent_msg.usage_metadata
+                                token_info = (
+                                    f"Input: `{u.get('input_tokens', 0)}` | "
+                                    f"Output: `{u.get('output_tokens', 0)}` | "
+                                    f"Total: `{u.get('total_tokens', 0)}`"
+                                )
+                            elif agent_msg.response_metadata.get(
+                                "token_usage"
+                            ):
+                                u = agent_msg.response_metadata[
+                                    "token_usage"
+                                ]
+                                token_info = (
+                                    f"Input: `{u.get('prompt_tokens', 0)}` | "
+                                    f"Output: `{u.get('completion_tokens', 0)}` | "
+                                    f"Total: `{u.get('total_tokens', 0)}`"
+                                )
+
+                            model_name = (
+                                agent_msg.response_metadata.get(
+                                    "model_name", "Azure OpenAI"
+                                )
+                            )
+                            st.caption(
+                                f"🤖 **Model:** `{model_name}` | "
+                                f"📊 **Tokens** — {token_info}"
+                            )
+
+                            if agent_msg.content:
+                                st.success("✍️ **Final answer ready!**")
+                                answer = agent_msg.content
 
                         with st.expander(
                             "⚙️ Raw Final Answer Payload",
@@ -1079,12 +1104,16 @@ if prompt:
                 # ==============================
                 # TOOLS NODE → OBSERVE
                 # ==============================
-                elif "tools" in chunk:
+                elif stream_type == "updates" and "tools" in chunk:
                     phase_elapsed = (
                         time.time() - phase_start_time
                     )
                     node_transitions.append("tools")
                     phase_start_time = time.time()
+                    
+                    # Clear streamed preamble if a tool is called
+                    streamed_text = ""
+                    final_answer_container.empty()
 
                     for m in chunk["tools"]["messages"]:
                         accumulated_messages.append(m)
@@ -1253,5 +1282,6 @@ if prompt:
                 expanded=False,
             )
 
-        # ---- Final answer ----
-        st.markdown(answer)
+        # ---- Final answer (already streamed) ----
+        # we don't need to rewrite the answer here because it is already inside `final_answer_container`
+        pass

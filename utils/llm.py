@@ -20,6 +20,7 @@ def get_llm():
         api_version="2025-01-01-preview",
         deployment_name="gpt-4.1",
         temperature=0,
+        streaming=True,
     )
 
 
